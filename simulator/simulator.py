@@ -11,6 +11,7 @@ import time
 
 HOST, PORT = "127.0.0.1", 5005
 RATE_HZ = 10  # packets per second
+DROP_PROB = 0.05
 
 
 class UAVSimulator:
@@ -60,7 +61,8 @@ def main():
     try:
         while True:
             packet = sim.step(dt)
-            sock.sendto(json.dumps(packet).encode("utf-8"), (HOST, PORT))
+            if random.random() >= DROP_PROB:
+                sock.sendto(json.dumps(packet).encode("utf-8"), (HOST, PORT))
             if packet["seq"] % RATE_HZ == 0:
                 print(packet)
             time.sleep(dt)
