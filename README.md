@@ -19,13 +19,13 @@ Requires Python 3. No external libraries needed.
 
 Open two terminals in the project folder:
 
-1. `python ground_station/receiver_test.py`
+1. `python ground_station/ground_station.py`
 2. `python simulator/simulator.py`
 
 ## Roadmap
 
 - [x] Telemetry simulator
-- [ ] Ground station with packet loss and latency tracking
+- [x] Ground station with packet loss and latency tracking
 - [ ] Live dashboard with real-time charts
 - [ ] Threshold-based alarms and data logging
 - [ ] Replay mode
