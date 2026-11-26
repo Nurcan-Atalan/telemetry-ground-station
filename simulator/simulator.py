@@ -1,0 +1,74 @@
+"""UAV telemetry simulator.
+
+Generates realistic-looking sensor data (altitude, speed, acceleration,
+battery, GPS, heading) and sends it as JSON packets over UDP.
+"""
+import json
+import math
+import random
+import socket
+import time
+
+HOST, PORT = "127.0.0.1", 5005
+RATE_HZ = 10  # packets per second
+
+
+class UAVSimulator:
+    def __init__(self):
+        self.t = 0.0
+        self.seq = 0
+        self.battery = 100.0          # percent
+        self.lat, self.lon = 40.90, 29.20  # arbitrary start point
+        self.heading = 90.0           # degrees
+
+    def step(self, dt):
+        """Advance the simulation by dt seconds and return one packet."""
+        self.t += dt
+        self.seq += 1
+
+        altitude = 120 + 30 * math.sin(self.t / 20) + random.gauss(0, 0.5)
+        speed = 22 + 3 * math.sin(self.t / 10) + random.gauss(0, 0.3)
+        accel = 0.3 * math.cos(self.t / 10) + random.gauss(0, 0.2)
+
+        # slow turning + position update (flat-earth approximation)
+        self.heading = (self.heading + 2 * math.sin(self.t / 15) * dt) % 360
+        h = math.radians(self.heading)
+        self.lat += speed * dt * math.cos(h) / 111_320
+        self.lon += speed * dt * math.sin(h) / (111_320 * math.cos(math.radians(self.lat)))
+
+        self.battery = max(0.0, self.battery - 0.05 * dt)
+
+        return {
+            "seq": self.seq,
+            "timestamp": time.time(),
+            "altitude_m": round(altitude, 2),
+            "speed_ms": round(speed, 2),
+            "accel_ms2": round(accel, 3),
+            "battery_pct": round(self.battery, 2),
+            "lat": round(self.lat, 6),
+            "lon": round(self.lon, 6),
+            "heading_deg": round(self.heading, 1),
+        }
+
+
+def main():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sim = UAVSimulator()
+    dt = 1 / RATE_HZ
+    print(f"Sending telemetry to {HOST}:{PORT} at {RATE_HZ} Hz (Ctrl+C to stop)")
+
+    try:
+        while True:
+            packet = sim.step(dt)
+            sock.sendto(json.dumps(packet).encode("utf-8"), (HOST, PORT))
+            if packet["seq"] % RATE_HZ == 0:
+                print(packet)
+            time.sleep(dt)
+    except KeyboardInterrupt:
+        print("\nSimulator stopped.")
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
