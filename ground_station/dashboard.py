@@ -1,42 +1,74 @@
 """Live telemetry dashboard.
 
-Receives UDP telemetry (same stream as ground_station.py) and plots
-altitude, speed, battery and the GPS track in real time, together with
-link statistics (packet loss, latency, link status).
+Receives the UDP telemetry stream and shows altitude, speed, battery, the
+GPS track, link statistics and alarms in real time. Everything is also
+logged to CSV files in the logs/ folder.
 
 Run it INSTEAD of ground_station.py (both listen on the same port).
 """
+import queue
 import socket
+import threading
 import time
 from collections import deque
 
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
-from ground_station import (
-    HISTORY_SIZE, HOST, LINK_TIMEOUT_S, PORT, LinkStats, parse_packet,
-)
+from data_logger import TelemetryLogger
+from ground_station import HOST, PORT, GroundStation
 
 REFRESH_MS = 100
+RECENT_EVENTS = 6
 
 
-def main():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((HOST, PORT))
-    sock.setblocking(False)
+class UdpReceiver(threading.Thread):
+    """Reads UDP packets in the background and timestamps them on arrival.
 
-    stats = LinkStats()
-    state = {"t0": None, "last_rx": None, "invalid": 0}
-    t = deque(maxlen=HISTORY_SIZE)
-    alt = deque(maxlen=HISTORY_SIZE)
-    speed = deque(maxlen=HISTORY_SIZE)
-    batt = deque(maxlen=HISTORY_SIZE)
-    lat = deque(maxlen=HISTORY_SIZE)
-    lon = deque(maxlen=HISTORY_SIZE)
+    Timestamping here (not when the chart redraws) keeps the latency
+    measurement independent of the GUI refresh rate.
+    """
 
-    # ---- figure layout ----
-    fig, axes = plt.subplots(2, 2, figsize=(11, 7))
-    ax_alt, ax_speed, ax_batt, ax_map = axes.flat
+    def __init__(self, host, port):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((host, port))
+        self.sock.settimeout(0.2)
+        self.queue = queue.Queue()
+        self._stop_event = threading.Event()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            try:
+                raw, _ = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.queue.put((raw, time.time()))
+
+    def stop(self):
+        self._stop_event.set()
+        self.join(timeout=1.0)
+        self.sock.close()
+
+
+def build_dashboard(station, packets):
+    """Create the figure. Returns (figure, update function).
+
+    `packets` is a queue.Queue of (raw_bytes, receive_time) tuples.
+    """
+    thr = station.alarms.thresholds
+    recent = deque(maxlen=RECENT_EVENTS)
+    state = {"t0": None}
+
+    fig = plt.figure(figsize=(12.5, 7.5))
+    grid = fig.add_gridspec(2, 3)
+    ax_alt = fig.add_subplot(grid[0, 0])
+    ax_speed = fig.add_subplot(grid[0, 1])
+    ax_batt = fig.add_subplot(grid[0, 2])
+    ax_map = fig.add_subplot(grid[1, 0])
+    ax_alarm = fig.add_subplot(grid[1, 1:])
     status = fig.suptitle("Waiting for data...", fontsize=12)
 
     (line_alt,) = ax_alt.plot([], [], color="tab:blue")
@@ -44,6 +76,13 @@ def main():
     (line_batt,) = ax_batt.plot([], [], color="tab:green")
     (line_map,) = ax_map.plot([], [], color="tab:purple")
     (dot_map,) = ax_map.plot([], [], "o", color="red")
+
+    limit_style = dict(color="red", linestyle="--", alpha=0.5, linewidth=1)
+    ax_alt.axhline(thr.altitude_max_m, **limit_style)
+    ax_alt.axhline(thr.altitude_min_m, **limit_style)
+    ax_speed.axhline(thr.speed_max_ms, **limit_style)
+    ax_batt.axhline(thr.battery_warning_pct, **limit_style)
+    ax_batt.axhline(thr.battery_critical_pct, **limit_style)
 
     for ax, title, ylabel in (
         (ax_alt, "Altitude", "m"),
@@ -60,51 +99,58 @@ def main():
     ax_map.set_ylabel("latitude")
     ax_map.grid(True, alpha=0.3)
     ax_map.ticklabel_format(useOffset=False, style="plain")
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    ax_map.locator_params(axis="x", nbins=4)
 
-    # ---- data handling ----
-    def receive():
-        """Read every packet waiting on the socket without blocking."""
-        while True:
-            try:
-                raw, _ = sock.recvfrom(4096)
-            except BlockingIOError:
-                return
-            packet = parse_packet(raw)
-            if packet is None:
-                state["invalid"] += 1
-                continue
-            stats.update(packet)
-            if state["t0"] is None:
-                state["t0"] = packet["timestamp"]
-            t.append(packet["timestamp"] - state["t0"])
-            alt.append(packet["altitude_m"])
-            speed.append(packet["speed_ms"])
-            batt.append(packet["battery_pct"])
-            lat.append(packet["lat"])
-            lon.append(packet["lon"])
-            state["last_rx"] = time.time()
+    ax_alarm.axis("off")
+    ax_alarm.set_title("Alarms")
+    text_style = dict(va="top", ha="left", family="monospace", fontsize=9,
+                      transform=ax_alarm.transAxes)
+    active_text = ax_alarm.text(0.0, 0.98, "", **text_style)
+    events_text = ax_alarm.text(0.0, 0.52, "", color="dimgray", **text_style)
+    fig.subplots_adjust(left=0.09, right=0.98, top=0.91, bottom=0.09, hspace=0.4, wspace=0.3)
 
     def update(_frame):
-        receive()
-        link_ok = (
-            state["last_rx"] is not None
-            and time.time() - state["last_rx"] < LINK_TIMEOUT_S
-        )
-        if not t:
-            return
-        status.set_text(
-            f"Link: {'OK' if link_ok else 'LOST'}  |  loss {stats.loss_pct:.1f}%  |  "
-            f"latency {stats.avg_latency_ms:.2f} ms  |  invalid {state['invalid']}"
-        )
-        status.set_color("green" if link_ok else "red")
+        new_events = []
+        while True:
+            try:
+                raw, recv_time = packets.get_nowait()
+            except queue.Empty:
+                break
+            packet, events = station.ingest(raw, recv_time)
+            new_events.extend(events)
+            if packet is not None and state["t0"] is None:
+                state["t0"] = packet["timestamp"]
+        new_events.extend(station.check_link())
+        for event in new_events:
+            line = event.format()
+            recent.append(line)
+            print(line)
 
-        times = list(t)
-        line_alt.set_data(times, list(alt))
-        line_speed.set_data(times, list(speed))
-        line_batt.set_data(times, list(batt))
-        line_map.set_data(list(lon), list(lat))
-        dot_map.set_data([lon[-1]], [lat[-1]])
+        # alarm panel
+        active = list(station.alarms.active.values())
+        if active:
+            active_text.set_text("ACTIVE ALARMS\n" + "\n".join(
+                f"  ! {a.name}: {a.message}" for a in active))
+            critical = any(a.severity == "CRITICAL" for a in active)
+            active_text.set_color("tab:red" if critical else "darkorange")
+        else:
+            active_text.set_text("ACTIVE ALARMS\n  none")
+            active_text.set_color("tab:green")
+        events_text.set_text("RECENT EVENTS\n" + (
+            "\n".join(f"  {line}" for line in recent) if recent else "  none"))
+
+        if not station.history:
+            return
+        history = list(station.history)
+        t0 = state["t0"]
+        times = [p["timestamp"] - t0 for p in history]
+        lons = [p["lon"] for p in history]
+        lats = [p["lat"] for p in history]
+        line_alt.set_data(times, [p["altitude_m"] for p in history])
+        line_speed.set_data(times, [p["speed_ms"] for p in history])
+        line_batt.set_data(times, [p["battery_pct"] for p in history])
+        line_map.set_data(lons, lats)
+        dot_map.set_data([lons[-1]], [lats[-1]])
 
         x_min, x_max = times[0], max(times[-1], times[0] + 10)
         for ax in (ax_alt, ax_speed, ax_batt):
@@ -113,11 +159,37 @@ def main():
             ax.relim()
             ax.autoscale_view(scalex=ax is ax_map)
 
+        link_ok = station.link_ok()
+        status.set_text(
+            f"Link: {'OK' if link_ok else 'LOST'}  |  packets {station.stats.received}  |  "
+            f"loss {station.stats.loss_pct:.1f}%  |  "
+            f"latency {station.stats.avg_latency_ms:.2f} ms  |  invalid {station.invalid}"
+        )
+        status.set_color("green" if link_ok else "red")
+
+    return fig, update
+
+
+def main():
+    try:
+        receiver = UdpReceiver(HOST, PORT)
+    except OSError:
+        print(f"Port {PORT} is already in use. Stop any other receiver "
+              "(ground_station.py, dashboard.py, receiver_test.py) and try again.")
+        return
+
+    logger = TelemetryLogger()
+    station = GroundStation(logger=logger)
+    receiver.start()
+    fig, update = build_dashboard(station, receiver.queue)
     anim = FuncAnimation(fig, update, interval=REFRESH_MS, cache_frame_data=False)
+    print(f"Dashboard listening on {HOST}:{PORT}. Logging to {logger.log_dir}")
     try:
         plt.show()
     finally:
-        sock.close()
+        receiver.stop()
+        logger.close()
+        print(f"Logs saved in: {logger.log_dir}")
     return anim
 
 

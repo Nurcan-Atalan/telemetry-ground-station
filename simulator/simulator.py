@@ -2,7 +2,13 @@
 
 Generates realistic-looking sensor data (altitude, speed, acceleration,
 battery, GPS, heading) and sends it as JSON packets over UDP.
+
+Examples:
+    python simulator/simulator.py
+    python simulator/simulator.py --battery-drain 1.0   # drains fast, triggers battery alarms
+    python simulator/simulator.py --drop 0.2            # 20% packet loss
 """
+import argparse
 import json
 import math
 import random
@@ -11,14 +17,16 @@ import time
 
 HOST, PORT = "127.0.0.1", 5005
 RATE_HZ = 10  # packets per second
-DROP_PROB = 0.05
+DROP_PROB = 0.05  # probability that a packet is not sent (simulates a bad link)
+BATTERY_DRAIN = 0.05  # percent per second
 
 
 class UAVSimulator:
-    def __init__(self):
+    def __init__(self, battery_drain=BATTERY_DRAIN):
         self.t = 0.0
         self.seq = 0
         self.battery = 100.0          # percent
+        self.battery_drain = battery_drain
         self.lat, self.lon = 40.90, 29.20  # arbitrary start point
         self.heading = 90.0           # degrees
 
@@ -37,7 +45,7 @@ class UAVSimulator:
         self.lat += speed * dt * math.cos(h) / 111_320
         self.lon += speed * dt * math.sin(h) / (111_320 * math.cos(math.radians(self.lat)))
 
-        self.battery = max(0.0, self.battery - 0.05 * dt)
+        self.battery = max(0.0, self.battery - self.battery_drain * dt)
 
         return {
             "seq": self.seq,
@@ -53,15 +61,23 @@ class UAVSimulator:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="UAV telemetry simulator")
+    parser.add_argument("--drop", type=float, default=DROP_PROB,
+                        help="packet drop probability, 0 to 1 (default: %(default)s)")
+    parser.add_argument("--battery-drain", type=float, default=BATTERY_DRAIN,
+                        help="battery drain in percent per second (default: %(default)s)")
+    args = parser.parse_args()
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sim = UAVSimulator()
+    sim = UAVSimulator(battery_drain=args.battery_drain)
     dt = 1 / RATE_HZ
-    print(f"Sending telemetry to {HOST}:{PORT} at {RATE_HZ} Hz (Ctrl+C to stop)")
+    print(f"Sending telemetry to {HOST}:{PORT} at {RATE_HZ} Hz, "
+          f"drop={args.drop}, battery drain={args.battery_drain}%/s (Ctrl+C to stop)")
 
     try:
         while True:
             packet = sim.step(dt)
-            if random.random() >= DROP_PROB:
+            if random.random() >= args.drop:
                 sock.sendto(json.dumps(packet).encode("utf-8"), (HOST, PORT))
             if packet["seq"] % RATE_HZ == 0:
                 print(packet)
